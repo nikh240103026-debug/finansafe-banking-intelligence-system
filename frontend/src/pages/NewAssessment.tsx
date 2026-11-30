@@ -150,7 +150,8 @@ export default function NewAssessment() {
   const resultRef = useRef<HTMLDivElement>(null);
   const toast = useToast();
   const { system } = useSystem();
-  const modelsMissing = system && (!system.models.default.loaded || !system.models.segment.loaded);
+  const defaultModel = system?.models.default;
+  const modelsMissing = system && (!(defaultModel?.loaded || defaultModel?.lazy) || !system.models.segment.loaded);
 
   useEffect(() => {
     try {

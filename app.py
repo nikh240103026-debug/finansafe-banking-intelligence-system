@@ -15,7 +15,9 @@ import os
 import pickle
 import random
 import sqlite3
+import threading
 import time
+import urllib.request
 from datetime import datetime
 from typing import Any
 
@@ -28,7 +30,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 DB_FILE = os.environ.get("FINANSAFE_DB", os.path.join(BASE_DIR, "finansafe.db"))
 LEGACY_CSV = os.path.join(BASE_DIR, "assessments.csv")
-FRAUD_CSV = os.path.join(BASE_DIR, "creditcard.csv")
+# Full dataset if present locally, otherwise the compact sample committed to the repo.
+FRAUD_CSV_CANDIDATES = ["creditcard.csv", "creditcard_sample.csv"]
 FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 
 app = Flask(__name__, static_folder=None)
@@ -38,14 +41,21 @@ app.config["JSON_SORT_KEYS"] = False
 # Models
 # ---------------------------------------------------------------------------
 
+# Small models load at startup.
 MODEL_FILES = {
-    "default": "credit_default_model.pkl",
     "segment": "customer_segmentation_model.pkl",
     "fraud": "fraud_detection_model.pkl",
 }
+# The credit default model is large, so it is loaded lazily on the first assessment.
+# The compact model is committed to the repo; the full 357 MB model is used only if
+# it is the one present locally. If neither exists, it is downloaded from
+# CREDIT_MODEL_URL (used by deployments that do not ship the file).
+DEFAULT_MODEL_CANDIDATES = ["credit_default_model_small.pkl", "credit_default_model.pkl"]
+
 # Values are fitted scikit-learn estimators (RandomForestClassifier / KMeans).
 models: dict[str, Any] = {}
 model_errors: dict[str, str] = {}
+_default_model_lock = threading.Lock()
 
 for key, filename in MODEL_FILES.items():
     path = os.path.join(MODELS_DIR, filename)
@@ -55,6 +65,44 @@ for key, filename in MODEL_FILES.items():
     except Exception as exc:  # noqa: BLE001 - report any load failure to the UI
         model_errors[key] = f"{type(exc).__name__}: {exc}"
         print(f"[FinanSafe] Could not load {filename}: {exc}")
+
+
+def _local_default_model_path() -> str | None:
+    for name in DEFAULT_MODEL_CANDIDATES:
+        path = os.path.join(MODELS_DIR, name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def get_default_model():
+    """Return the credit default model, loading (and if needed downloading) it once."""
+    if "default" in models:
+        return models["default"]
+    with _default_model_lock:
+        if "default" in models:  # another request loaded it while we waited
+            return models["default"]
+        try:
+            path = _local_default_model_path()
+            if path is None:
+                url = os.environ.get("CREDIT_MODEL_URL")
+                if not url:
+                    raise FileNotFoundError(
+                        "No credit default model in models/ and CREDIT_MODEL_URL is not set.")
+                os.makedirs(MODELS_DIR, exist_ok=True)
+                path = os.path.join(MODELS_DIR, DEFAULT_MODEL_CANDIDATES[0])
+                print("[FinanSafe] Downloading credit default model...")
+                urllib.request.urlretrieve(url, path + ".part")
+                os.replace(path + ".part", path)  # never leave a half-written model behind
+            print(f"[FinanSafe] Loading {os.path.basename(path)}...")
+            with open(path, "rb") as f:
+                models["default"] = pickle.load(f)
+            model_errors.pop("default", None)
+        except Exception as exc:  # noqa: BLE001 - report any load failure to the UI
+            model_errors["default"] = f"{type(exc).__name__}: {exc}"
+            print(f"[FinanSafe] Could not load credit default model: {exc}")
+            return None
+    return models["default"]
 
 SEGMENT_NAMES = {
     0: "Budget Customer",
@@ -81,21 +129,35 @@ fraud_idx = legit_idx = None
 original_amounts = original_times = None
 fraud_feature_cols: list[str] = []
 legit_mean = legit_std = None
+fraud_dataset_file: str | None = None
+fraud_dataset_error: str | None = None
 
-if os.path.exists(FRAUD_CSV):
-    df_fraud = pd.read_csv(FRAUD_CSV)
-    original_amounts = df_fraud["Amount"].copy()
-    original_times = df_fraud["Time"].copy()
-    scaler = StandardScaler()
-    df_fraud["Amount_Scaled"] = scaler.fit_transform(df_fraud[["Amount"]])
-    df_fraud["Time_Scaled"] = scaler.fit_transform(df_fraud[["Time"]])
-    df_fraud.drop(columns=["Amount", "Time"], inplace=True)
-    fraud_feature_cols = [c for c in df_fraud.columns if c != "Class"]
-    fraud_idx = df_fraud.index[df_fraud["Class"] == 1].to_numpy()
-    legit_idx = df_fraud.index[df_fraud["Class"] == 0].to_numpy()
-    legit_frame = df_fraud.loc[legit_idx, fraud_feature_cols]
-    legit_mean = legit_frame.mean()
-    legit_std = legit_frame.std().replace(0, 1)
+for _name in FRAUD_CSV_CANDIDATES:
+    _path = os.path.join(BASE_DIR, _name)
+    if not os.path.exists(_path):
+        continue
+    try:
+        df_fraud = pd.read_csv(_path)
+        original_amounts = df_fraud["Amount"].copy()
+        original_times = df_fraud["Time"].copy()
+        scaler = StandardScaler()
+        df_fraud["Amount_Scaled"] = scaler.fit_transform(df_fraud[["Amount"]])
+        df_fraud["Time_Scaled"] = scaler.fit_transform(df_fraud[["Time"]])
+        df_fraud.drop(columns=["Amount", "Time"], inplace=True)
+        fraud_feature_cols = [c for c in df_fraud.columns if c != "Class"]
+        fraud_idx = df_fraud.index[df_fraud["Class"] == 1].to_numpy()
+        legit_idx = df_fraud.index[df_fraud["Class"] == 0].to_numpy()
+        legit_frame = df_fraud.loc[legit_idx, fraud_feature_cols]
+        legit_mean = legit_frame.mean()
+        legit_std = legit_frame.std().replace(0, 1)
+        fraud_dataset_file = _name
+        fraud_dataset_error = None
+        break
+    except Exception as exc:  # noqa: BLE001 - try the next file, report the error to the UI
+        df_fraud = fraud_idx = legit_idx = original_amounts = original_times = None
+        legit_mean = legit_std = None
+        fraud_dataset_error = f"{_name}: {type(exc).__name__}: {exc}"
+        print(f"[FinanSafe] Could not load fraud dataset {fraud_dataset_error}")
 
 CHANNELS = ["Online Purchase", "ATM Withdrawal", "POS Terminal",
             "International Transfer", "Mobile Payment", "E-commerce"]
@@ -366,6 +428,12 @@ def api_error(message: str, status: int, **extra):
 def describe_model(key: str):
     m = models.get(key)
     if m is None:
+        if key == "default" and key not in model_errors:
+            if _local_default_model_path() or os.environ.get("CREDIT_MODEL_URL"):
+                return {"loaded": False, "lazy": True,
+                        "note": "Loads automatically on the first assessment."}
+            return {"loaded": False,
+                    "error": "No credit default model in models/ and CREDIT_MODEL_URL is not set."}
         return {"loaded": False, "error": model_errors.get(key, "Not loaded")}
     info = {"loaded": True, "algorithm": type(m).__name__}
     if hasattr(m, "n_estimators"):
@@ -401,6 +469,8 @@ def system_status():
         },
         "fraud_dataset": {
             "loaded": df_fraud is not None,
+            "source": fraud_dataset_file,
+            "error": fraud_dataset_error,
             "transactions": int(len(df_fraud)) if df_fraud is not None else 0,
             "fraud_cases": int(len(fraud_idx)) if fraud_idx is not None else 0,
         },
@@ -415,9 +485,8 @@ def system_status():
 
 @app.post("/api/assessments")
 def create_assessment():
-    missing = [k for k in ("default", "segment") if k not in models]
-    if missing:
-        return api_error("Required models are not loaded: " + ", ".join(missing), 503)
+    if "segment" not in models:
+        return api_error("The customer segmentation model is not loaded.", 503)
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -425,6 +494,11 @@ def create_assessment():
     data, errors = validate_assessment(payload)
     if errors:
         return api_error("Some fields are invalid.", 422, fields=errors)
+
+    default_model = get_default_model()  # loads on first use; may take a few seconds
+    if default_model is None:
+        return api_error("The credit default model could not be loaded: "
+                         + model_errors.get("default", "unknown error"), 503)
 
     started = time.perf_counter()
     b_score, b_label, factors = calculate_behavioral_risk(
@@ -437,7 +511,7 @@ def create_assessment():
         data["monthly_income"], data["credit_lines"], data["late_90"],
         data["real_estate_loans"], data["late_60_89"], data["dependents"],
     ]], columns=DEFAULT_FEATURES)
-    default_prob = float(models["default"].predict_proba(features)[0][1])
+    default_prob = float(default_model.predict_proba(features)[0][1])
     default_score = round(default_prob * 100, 1)
 
     segment = int(models["segment"].predict(
@@ -541,8 +615,8 @@ def screen_transaction():
     # also lets the type checker know they are not None below.
     if (df_fraud is None or fraud_idx is None or legit_idx is None or original_amounts is None
             or original_times is None or legit_mean is None or legit_std is None):
-        return api_error("creditcard.csv was not found in the project root, so there are no "
-                         "transactions to screen.", 503)
+        return api_error(fraud_dataset_error or "Neither creditcard.csv nor creditcard_sample.csv was "
+                         "found in the project root, so there are no transactions to screen.", 503)
 
     payload = request.get_json(silent=True) or {}
     kind = payload.get("type", "random")

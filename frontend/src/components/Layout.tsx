@@ -34,7 +34,8 @@ function SystemIndicator() {
     tone = "bg-bad";
     text = "Server unreachable";
   } else if (system) {
-    const loaded = Object.values(system.models).filter((m) => m.loaded).length;
+    // A lazily-loaded model counts as available: it loads on first use.
+    const loaded = Object.values(system.models).filter((m) => m.loaded || m.lazy).length;
     const ok = loaded === 3 && system.fraud_dataset.loaded;
     tone = ok ? "bg-good" : "bg-warn";
     text = ok ? "All systems operational" : `${loaded}/3 models loaded${system.fraud_dataset.loaded ? "" : " · no fraud data"}`;

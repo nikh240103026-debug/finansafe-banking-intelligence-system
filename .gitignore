@@ -1,9 +1,8 @@
-# Large datasets
+# Large dataset (a compact creditcard_sample.csv is committed instead)
 creditcard.csv
-assessments.csv
 
-# Trained ML models
-models/*.pkl
+# Large trained credit default model (credit_default_model_small.pkl is committed instead)
+models/credit_default_model.pkl
 
 # Runtime database
 finansafe.db
@@ -16,7 +15,6 @@ __pycache__/
 venv/
 
 # Frontend
-frontend/node_modules/
-frontend/dist/
 node_modules/
+frontend/node_modules/
 frontend/*.tsbuildinfo

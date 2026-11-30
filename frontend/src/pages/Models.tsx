@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Database, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Database, RefreshCw } from "lucide-react";
 import type { ModelInfo } from "../lib/types";
 import { Button, Card, CardHeader, ErrorState, PageHeader, Spinner } from "../components/ui";
 import { DecisionBadge } from "../components/status";
@@ -36,6 +36,10 @@ function ModelCard({ m }: { m: ModelInfo }) {
             <span className="inline-flex items-center gap-1 rounded-full bg-good-bg px-2 py-0.5 text-xs font-medium text-good-ink">
               <CheckCircle2 className="size-3.5" aria-hidden /> Loaded
             </span>
+          ) : m.lazy ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-brand-50 px-2 py-0.5 text-xs font-medium text-brand-700">
+              <Clock className="size-3.5" aria-hidden /> Loads on first use
+            </span>
           ) : (
             <span className="inline-flex items-center gap-1 rounded-full bg-bad-bg px-2 py-0.5 text-xs font-medium text-bad-ink">
               <AlertTriangle className="size-3.5" aria-hidden /> Not loaded
@@ -44,7 +48,8 @@ function ModelCard({ m }: { m: ModelInfo }) {
         }
       />
       <div className="space-y-4 p-5">
-        {!m.loaded && <p className="rounded-lg bg-bad-bg px-3 py-2 text-xs text-bad-ink">{m.error}</p>}
+        {!m.loaded && m.error && <p className="rounded-lg bg-bad-bg px-3 py-2 text-xs text-bad-ink">{m.error}</p>}
+        {m.lazy && m.note && <p className="rounded-lg bg-page px-3 py-2 text-xs text-ink-2">{m.note} Details appear here once it has loaded.</p>}
         <dl className="grid grid-cols-2 gap-3 text-sm">
           <div>
             <dt className="text-xs text-ink-2">Algorithm</dt>
@@ -132,11 +137,14 @@ export default function Models() {
             </span>
             {system.fraud_dataset.loaded ? (
               <span className="tabular text-ink-2">
-                {system.fraud_dataset.transactions.toLocaleString()} transactions · {system.fraud_dataset.fraud_cases.toLocaleString()} fraud cases (
+                <code className="text-xs">{system.fraud_dataset.source}</code> · {system.fraud_dataset.transactions.toLocaleString()} transactions ·{" "}
+                {system.fraud_dataset.fraud_cases.toLocaleString()} fraud cases (
                 {((system.fraud_dataset.fraud_cases / system.fraud_dataset.transactions) * 100).toFixed(2)}%)
               </span>
             ) : (
-              <span className="text-bad-ink">creditcard.csv not found — fraud screening is disabled.</span>
+              <span className="text-bad-ink">
+                {system.fraud_dataset.error ?? "Neither creditcard.csv nor creditcard_sample.csv was found"} — fraud screening is disabled.
+              </span>
             )}
           </Card>
 

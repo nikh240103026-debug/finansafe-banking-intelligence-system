@@ -46,6 +46,9 @@ export interface Assessment extends AssessmentInput {
 
 export interface ModelInfo {
   loaded: boolean;
+  /** Not loaded yet, but available: it loads automatically on first use. */
+  lazy?: boolean;
+  note?: string;
   error?: string;
   name: string;
   dataset: string;
@@ -60,7 +63,7 @@ export interface ModelInfo {
 
 export interface SystemStatus {
   models: { default: ModelInfo; segment: ModelInfo; fraud: ModelInfo };
-  fraud_dataset: { loaded: boolean; transactions: number; fraud_cases: number };
+  fraud_dataset: { loaded: boolean; source: string | null; error: string | null; transactions: number; fraud_cases: number };
   segments: Record<string, string>;
   server_time: string;
 }

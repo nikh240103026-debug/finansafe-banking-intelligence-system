@@ -183,7 +183,7 @@ export default function FraudMonitor() {
           <p>
             {!system.models.fraud.loaded
               ? "The fraud-detection model is not loaded on the server."
-              : "creditcard.csv is missing from the project root, so there are no transactions to screen."}{" "}
+              : system.fraud_dataset.error ?? "No fraud dataset (creditcard.csv or creditcard_sample.csv) was found, so there are no transactions to screen."}{" "}
             See <Link to="/models" className="font-medium underline">Models & policy</Link>.
           </p>
         </div>
