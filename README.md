@@ -37,27 +37,29 @@ All three models are pre-trained offline using real public datasets and loaded a
 ## System Architecture
 
 ```
-User (Browser)
+Browser — React single-page app (frontend/)
       |
+      |  JSON over /api/*
       v
-Flask Web Server (app.py)
+Flask API server (app.py)
       |
-      |---> /               Customer Assessment Page
-      |---> /analyze        Runs Default Model + Segmentation Model + Behavioral Engine
-      |---> /fraud          Fraud Detection Page
-      |---> /fraud_predict  Runs Fraud Detection Model on real transaction
-      |---> /dashboard      Reads assessments.csv, displays all records + stats
+      |---> GET   /api/system                       Model + dataset status, feature importances
+      |---> POST  /api/assessments                  Validates input, runs default model + segmentation + behavioral engine
+      |---> GET   /api/assessments                  All assessments (newest first)
+      |---> GET   /api/assessments/<id>             One assessment
+      |---> PATCH /api/assessments/<id>/review      Underwriter final decision + note
+      |---> GET   /api/assessments/export.csv       CSV export
+      |---> POST  /api/fraud/screen                 Screens a real transaction from the dataset
+      |---> GET   /api/fraud/screenings             Screening log + confusion-matrix totals
+      |---> DELETE /api/fraud/screenings            Clears the screening log
+      |---> /*                                      Serves the built frontend (frontend/dist)
       |
-      |---> models/
-      |         credit_default_model.pkl
-      |         customer_segmentation_model.pkl
-      |         fraud_detection_model.pkl
-      |
-      |---> assessments.csv     (runtime storage, appended on each assessment)
-      |---> creditcard.csv      (fraud dataset, loaded once at startup)
+      |---> models/*.pkl         (loaded once at startup)
+      |---> finansafe.db         (SQLite — assessments and fraud screenings)
+      |---> creditcard.csv       (fraud dataset, loaded once at startup)
 ```
 
-The frontend is rendered entirely server-side as Python f-strings injected into a base HTML template. There is no JavaScript framework, no frontend build step, and no external CSS library.
+The frontend is a React + TypeScript app built with Vite and styled with Tailwind CSS. In development, Vite proxies `/api` to Flask; in production, Flask serves the compiled bundle from `frontend/dist`.
 
 ---
 
@@ -231,31 +233,26 @@ The final loan decision combines the ML default probability, the behavioral risk
 
 ## Application Pages and Routes
 
-| Route | Method | Description |
+| Page | Path | What it does |
 |---|---|---|
-| `/` | GET | Customer Assessment form page |
-| `/analyze` | POST | Processes form, runs all models, appends to CSV, returns results |
-| `/fraud` | GET | Fraud Detection page with dataset availability check |
-| `/fraud_predict` | POST | Selects real transaction from dataset, runs fraud model, returns verdict |
-| `/dashboard` | GET | Reads assessments.csv, displays full assessment history with statistics |
+| Overview | `/` | KPIs (applications, approval rate, review queue, blocked transactions), applications over time, decision mix, customer segments, risk map, review queue |
+| New assessment | `/assess` | Sectioned application form with inline validation, live loan-to-income check and sample profiles; shows the decision, default probability, behavioral score with factor-by-factor breakdown; printable report |
+| Applications | `/applications` | Searchable, sortable, paginated list with status tabs (Needs review / Approved / Rejected); filters are kept in the URL; CSV export |
+| Application detail | `/applications/:id` | Full report plus the underwriter panel to approve or reject with a mandatory note (kept for audit alongside the model's recommendation) |
+| Fraud monitor | `/fraud` | Screen one transaction or run a live stream; verdict, fraud probability, top model signals, running precision / recall / confusion matrix and screening log |
+| Models & policy | `/models` | Live model status (algorithm, trees, feature importances, cluster centroids), behavioral rules and the loan decision policy |
+
+The API contract is listed under [System Architecture](#system-architecture). Validation errors return `422` with a per-field `fields` map that the UI shows next to each input.
 
 ---
 
 ## Data Storage
 
-All completed assessments are appended to `assessments.csv` in the project root. The file is created automatically on first run if it does not exist.
+Assessments and fraud screenings are stored in a SQLite database, `finansafe.db`, in the project root (override the location with the `FINANSAFE_DB` environment variable). It is created automatically on first run.
 
-**CSV Columns (21 total):**
+If the database is empty and a legacy `assessments.csv` exists, its rows are imported once on startup. Imported rows have no per-factor breakdown, which the UI notes on their reports.
 
-```
-timestamp, name, age, income, annual_income, spending_score,
-debt_ratio, utilization, dependents, credit_lines, real_estate_loans,
-late_30_59, late_60_89, late_90, loan_amount,
-behavioral_score, behavioral_label, default_score, default_label,
-segment, recommendation
-```
-
-This file is gitignored and exists only at runtime on the local machine.
+Each assessment stores the inputs, the behavioral score and its factors, the default probability, the segment, the model recommendation and reason, and — if an underwriter acted on it — the final decision, note and timestamp. Use **Export CSV** on the Applications page (or `GET /api/assessments/export.csv`) to download everything.
 
 ---
 
@@ -264,18 +261,22 @@ This file is gitignored and exists only at runtime on the local machine.
 ```
 FinanSafe/
 |
-|-- app.py                              Main Flask application
-|-- assessments.csv                     Runtime assessment log (auto-created, gitignored)
-|-- creditcard.csv                      Fraud detection dataset (gitignored)
-|-- .gitignore                          Excludes models, datasets, and CSV log
+|-- app.py                     Flask JSON API + static host for the built frontend
+|-- finansafe.db               SQLite database (auto-created, gitignored)
+|-- assessments.csv            Legacy CSV log (imported once into SQLite)
+|-- creditcard.csv             Fraud detection dataset (gitignored)
 |
-|-- models/
-|       credit_default_model.pkl        Trained default prediction model (gitignored)
-|       customer_segmentation_model.pkl Trained K-Means segmentation model (gitignored)
-|       fraud_detection_model.pkl       Trained fraud detection model (gitignored)
+|-- models/                    Trained model pickles (gitignored)
+|
+|-- frontend/
+|       package.json
+|       vite.config.ts         Dev server on :5173, proxies /api to Flask on :5000
+|       src/
+|           main.tsx           Routes
+|           lib/               API client, types, formatting, data hook
+|           components/        Layout, UI kit, status badges, report, charts, toasts
+|           pages/             Overview, NewAssessment, Applications, ApplicationDetail, FraudMonitor, Models
 ```
-
-Note: The models and datasets are excluded from version control due to file size. They must be trained or sourced separately and placed in the correct paths before running the application.
 
 ---
 
@@ -312,6 +313,13 @@ source .venv/bin/activate
 pip install flask pandas numpy scikit-learn
 ```
 
+The frontend needs **Node.js 20+** and npm:
+
+```bash
+cd frontend
+npm install
+```
+
 ### Step 4 — Add the trained models
 
 Place the following pickle files in a `models/` directory at the project root:
@@ -339,26 +347,27 @@ Without this file, the Fraud Detection page will display a warning and the trans
 
 ## Running the Application
 
-Always run the application from inside the project directory to ensure all relative file paths resolve correctly:
+**Production-style (one server):**
 
 ```bash
-cd finansafe-banking-intelligence-system
-python app.py
+cd frontend
+npm install
+npm run build        # outputs frontend/dist
+cd ..
+python app.py        # http://127.0.0.1:5000
 ```
 
-Then open your browser and navigate to:
+**Development (hot reload):**
 
-```
-http://127.0.0.1:5000
+```bash
+# terminal 1
+python app.py                      # API on :5000
+
+# terminal 2
+cd frontend && npm run dev         # UI on http://localhost:5173
 ```
 
-If you encounter file-not-found errors for models or the dataset, add the following near the top of `app.py` to confirm the working directory at runtime:
-
-```python
-import os
-print("Working directory:", os.getcwd())
-print("creditcard.csv found:", os.path.exists('creditcard.csv'))
-```
+Startup takes several seconds while the models and the 150 MB fraud dataset load. Set `PORT` to change the Flask port. For a real deployment, run Flask behind a production WSGI server (e.g. `waitress-serve --port=5000 app:app` on Windows or `gunicorn app:app` on Linux).
 
 ---
 
@@ -380,25 +389,20 @@ print("creditcard.csv found:", os.path.exists('creditcard.csv'))
 
 ## Known Limitations
 
-- No user authentication or session isolation. All assessments are written to a single shared CSV file.
-- Storage is file-based (CSV). There is no database, so concurrent writes from multiple users may cause data corruption.
-- The fraud model requires `creditcard.csv` to be present at startup. If it is missing, fraud simulation is entirely disabled.
-- The frontend is rendered as inline Python strings. There are no separate HTML template files, making UI changes more difficult to maintain.
+- No user authentication or roles. Anyone who can reach the server can create assessments and record underwriter decisions; add authentication before exposing it beyond a trusted network.
+- SQLite is suitable for a single server with light concurrency; move to PostgreSQL for multi-instance deployments.
+- The fraud monitor replays transactions from `creditcard.csv`. Many of them were in the model's training data, so the live precision/recall shown is optimistic.
+- The fraud model requires `creditcard.csv` to be present at startup. If it is missing, fraud screening is disabled (the UI explains why).
 - Models are not versioned or retrained on new data. Any data drift over time will reduce prediction quality.
-- There are no API endpoints. All interactions are form POST requests returning full HTML pages.
-- The application has no mobile-responsive layout.
 - Model files are gitignored, meaning the repository cannot be run standalone without separately sourcing or retraining the models.
 
 ---
 
 ## Future Improvements
 
-- Migrate storage from CSV to a relational database (PostgreSQL or SQLite) to support concurrent access and proper querying
+- Migrate storage from SQLite to PostgreSQL for multi-instance deployments
 - Add user authentication with role-based access (underwriter, analyst, admin)
-- Expose REST API endpoints so the risk engine can be consumed by external applications
-- Separate HTML templates into Jinja2 `.html` files for maintainability
 - Add model versioning and a retraining pipeline triggered by new assessment data
-- Implement mobile-responsive design
 - Add model explainability output (SHAP values) to show which features drove each decision
 - Deploy to a cloud platform (Render, Railway, or AWS) with environment variable configuration for file paths
 - Include the model training notebooks in the repository so the project can be fully reproduced from source data

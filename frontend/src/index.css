@@ -1,0 +1,72 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+  --color-page: #f5f6f8;
+  --color-surface: #ffffff;
+  --color-ink: #191919;
+  --color-ink-2: #5c5f66;
+  --color-ink-3: #8a8d93;
+  --color-line: #e5e7eb;
+  --color-line-strong: #c2c2c2;
+
+  --color-brand-50: #eef5fe;
+  --color-brand-100: #cce3fd;
+  --color-brand-300: #6aabf1;
+  --color-brand-500: #2370cd;
+  --color-brand-600: #1b64be;
+  --color-brand-700: #0f4a96;
+  --color-brand-800: #0e3d7e;
+  --color-brand-900: #0b2b59;
+
+  /* Status colors are reserved for decisions/risk and always paired with an icon + label */
+  --color-good: #0aac23;
+  --color-good-ink: #006c10;
+  --color-good-bg: #e8f7ea;
+  --color-warn: #fbb315;
+  --color-warn-ink: #7a5200;
+  --color-warn-bg: #fff5dc;
+  --color-bad: #dc3c3d;
+  --color-bad-ink: #a32021;
+  --color-bad-bg: #fdecec;
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    background: var(--color-page);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand-500);
+    outline-offset: 2px;
+  }
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff;
+  }
+  .print-full {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .print-card {
+    box-shadow: none !important;
+    break-inside: avoid;
+  }
+}

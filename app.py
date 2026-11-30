@@ -1,713 +1,651 @@
-from flask import Flask, request, render_template_string, redirect, url_for, session
-import pickle
-import pandas as pd
-import numpy as np
+"""FinanSafe — Banking Intelligence System.
+
+JSON API + static host for the React frontend in ``frontend/``.
+
+Business rules (behavioral scoring, loan recommendation) are unchanged from the
+original server-rendered version; they now also return a factor breakdown so
+the UI can explain each decision.
+"""
+from __future__ import annotations
+
 import csv
+import io
+import json
 import os
+import pickle
 import random
+import sqlite3
+import time
 from datetime import datetime
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 from sklearn.preprocessing import StandardScaler
 
-app = Flask(__name__)
-app.secret_key = 'finansafe2026'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+DB_FILE = os.environ.get("FINANSAFE_DB", os.path.join(BASE_DIR, "finansafe.db"))
+LEGACY_CSV = os.path.join(BASE_DIR, "assessments.csv")
+FRAUD_CSV = os.path.join(BASE_DIR, "creditcard.csv")
+FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 
-# --- Load models (Keeping original logic) ---
-# Note: Ensure these files exist in your local 'models/' directory
-try:
-    with open('models/fraud_detection_model.pkl', 'rb') as f:
-        fraud_model = pickle.load(f)
+app = Flask(__name__, static_folder=None)
+app.config["JSON_SORT_KEYS"] = False
 
-    with open('models/credit_default_model.pkl', 'rb') as f:
-        default_model = pickle.load(f)
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
 
-    with open('models/customer_segmentation_model.pkl', 'rb') as f:
-        segment_model = pickle.load(f)
-except FileNotFoundError:
-    print("Warning: One or more model files not found. Ensure 'models/' directory is populated.")
+MODEL_FILES = {
+    "default": "credit_default_model.pkl",
+    "segment": "customer_segmentation_model.pkl",
+    "fraud": "fraud_detection_model.pkl",
+}
+# Values are fitted scikit-learn estimators (RandomForestClassifier / KMeans).
+models: dict[str, Any] = {}
+model_errors: dict[str, str] = {}
 
-segment_names = {
+for key, filename in MODEL_FILES.items():
+    path = os.path.join(MODELS_DIR, filename)
+    try:
+        with open(path, "rb") as f:
+            models[key] = pickle.load(f)
+    except Exception as exc:  # noqa: BLE001 - report any load failure to the UI
+        model_errors[key] = f"{type(exc).__name__}: {exc}"
+        print(f"[FinanSafe] Could not load {filename}: {exc}")
+
+SEGMENT_NAMES = {
     0: "Budget Customer",
     1: "Premium Customer",
     2: "Impulsive Buyer",
     3: "Careful Spender",
-    4: "Middle Customer"
+    4: "Middle Customer",
 }
 
-DATA_FILE = 'assessments.csv'
+DEFAULT_FEATURES = [
+    "RevolvingUtilizationOfUnsecuredLines", "age",
+    "NumberOfTime30-59DaysPastDueNotWorse", "DebtRatio",
+    "MonthlyIncome", "NumberOfOpenCreditLinesAndLoans",
+    "NumberOfTimes90DaysLate", "NumberRealEstateLoansOrLines",
+    "NumberOfTime60-89DaysPastDueNotWorse", "NumberOfDependents",
+]
 
-if not os.path.exists(DATA_FILE):
-    with open(DATA_FILE, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            'timestamp', 'name', 'age', 'income', 'annual_income',
-            'spending_score', 'debt_ratio', 'utilization', 'dependents',
-            'credit_lines', 'real_estate_loans', 'late_30_59',
-            'late_60_89', 'late_90', 'loan_amount',
-            'behavioral_score', 'behavioral_label',
-            'default_score', 'default_label',
-            'segment', 'recommendation'
-        ])
+# ---------------------------------------------------------------------------
+# Fraud dataset (sampled for simulated transaction screening)
+# ---------------------------------------------------------------------------
 
-# --- Load fraud dataset ---
 df_fraud = None
-fraud_samples = legit_samples = None
-fraud_amounts = legit_amounts = None
-fraud_times   = legit_times   = None
+fraud_idx = legit_idx = None
+original_amounts = original_times = None
+fraud_feature_cols: list[str] = []
+legit_mean = legit_std = None
 
-if os.path.exists('creditcard.csv'):
-    df_fraud = pd.read_csv('creditcard.csv')
+if os.path.exists(FRAUD_CSV):
+    df_fraud = pd.read_csv(FRAUD_CSV)
+    original_amounts = df_fraud["Amount"].copy()
+    original_times = df_fraud["Time"].copy()
     scaler = StandardScaler()
-    original_amounts = df_fraud['Amount'].copy()
-    original_times   = df_fraud['Time'].copy()
-    df_fraud['Amount_Scaled'] = scaler.fit_transform(df_fraud[['Amount']])
-    df_fraud['Time_Scaled']   = scaler.fit_transform(df_fraud[['Time']])
-    df_fraud.drop(columns=['Amount', 'Time'], inplace=True)
-    fraud_samples = df_fraud[df_fraud['Class'] == 1].copy()
-    legit_samples  = df_fraud[df_fraud['Class'] == 0].copy()
-    fraud_amounts  = original_amounts[fraud_samples.index]
-    legit_amounts  = original_amounts[legit_samples.index]
-    fraud_times    = original_times[fraud_samples.index]
-    legit_times    = original_times[legit_samples.index]
+    df_fraud["Amount_Scaled"] = scaler.fit_transform(df_fraud[["Amount"]])
+    df_fraud["Time_Scaled"] = scaler.fit_transform(df_fraud[["Time"]])
+    df_fraud.drop(columns=["Amount", "Time"], inplace=True)
+    fraud_feature_cols = [c for c in df_fraud.columns if c != "Class"]
+    fraud_idx = df_fraud.index[df_fraud["Class"] == 1].to_numpy()
+    legit_idx = df_fraud.index[df_fraud["Class"] == 0].to_numpy()
+    legit_frame = df_fraud.loc[legit_idx, fraud_feature_cols]
+    legit_mean = legit_frame.mean()
+    legit_std = legit_frame.std().replace(0, 1)
 
-LOCATIONS = ["Online Purchase", "ATM Withdrawal", "POS Terminal",
-             "International Transfer", "Mobile Payment", "E-commerce"]
+CHANNELS = ["Online Purchase", "ATM Withdrawal", "POS Terminal",
+            "International Transfer", "Mobile Payment", "E-commerce"]
 
-def seconds_to_time(seconds):
-    hours   = int((seconds % 86400) / 3600)
+
+def seconds_to_time(seconds: float) -> str:
+    hours = int((seconds % 86400) / 3600)
     minutes = int((seconds % 3600) / 60)
-    period  = "AM" if hours < 12 else "PM"
-    hours   = hours % 12 or 12
+    period = "AM" if hours < 12 else "PM"
+    hours = hours % 12 or 12
     return f"{hours:02d}:{minutes:02d} {period}"
 
+
+# ---------------------------------------------------------------------------
+# Business rules (unchanged scoring; now with explanations)
+# ---------------------------------------------------------------------------
+
+def risk_label(score: float) -> str:
+    if score >= 60:
+        return "HIGH RISK"
+    if score >= 30:
+        return "MEDIUM RISK"
+    return "LOW RISK"
+
+
 def calculate_behavioral_risk(debt_ratio, utilization, late_30_59, late_60_89,
-                               late_90, dependents, income, loan_amount):
-    score = 0
-    if debt_ratio > 0.8:    score += 30
-    elif debt_ratio > 0.5:  score += 15
-    elif debt_ratio > 0.3:  score += 5
+                              late_90, dependents, income, loan_amount):
+    """Rule-based behavioral score. Returns (score, label, factors)."""
+    factors = []
 
-    if utilization > 0.8:   score += 25
-    elif utilization > 0.5: score += 12
-    elif utilization > 0.3: score += 5
+    def add(name, points, detail):
+        if points:
+            factors.append({"factor": name, "points": points, "detail": detail})
 
-    score += late_30_59 * 8
-    score += late_60_89 * 12
-    score += late_90    * 20
+    if debt_ratio > 0.8:
+        add("Debt ratio", 30, f"{debt_ratio:.2f} is above 0.80")
+    elif debt_ratio > 0.5:
+        add("Debt ratio", 15, f"{debt_ratio:.2f} is between 0.50 and 0.80")
+    elif debt_ratio > 0.3:
+        add("Debt ratio", 5, f"{debt_ratio:.2f} is between 0.30 and 0.50")
 
-    if dependents > 4:   score += 10
-    elif dependents > 2: score += 5
+    if utilization > 0.8:
+        add("Credit utilization", 25, f"{utilization:.0%} is above 80%")
+    elif utilization > 0.5:
+        add("Credit utilization", 12, f"{utilization:.0%} is between 50% and 80%")
+    elif utilization > 0.3:
+        add("Credit utilization", 5, f"{utilization:.0%} is between 30% and 50%")
+
+    add("30–59 day late payments", late_30_59 * 8, f"{late_30_59} × 8 points")
+    add("60–89 day late payments", late_60_89 * 12, f"{late_60_89} × 12 points")
+    add("90+ day late payments", late_90 * 20, f"{late_90} × 20 points")
+
+    if dependents > 4:
+        add("Dependents", 10, f"{dependents} dependents (more than 4)")
+    elif dependents > 2:
+        add("Dependents", 5, f"{dependents} dependents (3–4)")
 
     annual_income = income * 12
     if annual_income > 0:
         lti = loan_amount / annual_income
-        if lti > 5:   score += 30
-        elif lti > 3: score += 15
-        elif lti > 1: score += 5
+        if lti > 5:
+            add("Loan-to-income", 30, f"{lti:.1f}× annual income (above 5×)")
+        elif lti > 3:
+            add("Loan-to-income", 15, f"{lti:.1f}× annual income (3–5×)")
+        elif lti > 1:
+            add("Loan-to-income", 5, f"{lti:.1f}× annual income (1–3×)")
 
-    score = min(score, 100)
-    if score >= 60:   return score, "HIGH RISK",   "#ef4444" # Modern Red
-    elif score >= 30: return score, "MEDIUM RISK", "#f59e0b" # Modern Amber
-    else:             return score, "LOW RISK",    "#10b981" # Modern Emerald
+    raw = sum(f["points"] for f in factors)
+    score = min(raw, 100)
+    return score, risk_label(score), factors
+
 
 def get_loan_recommendation(default_prob, behavioral_score, segment,
-                             monthly_income, loan_amount):
-    annual_income  = monthly_income * 12
+                            monthly_income, loan_amount):
+    annual_income = monthly_income * 12
     loan_to_income = (loan_amount / annual_income) if annual_income > 0 else 999
 
     if loan_to_income > 5:
-        return ("REJECTED", f"Loan amount is {loan_to_income:.1f}x annual income. Exceeds maximum allowed ratio of 5x.", "#ef4444")
+        return ("REJECTED", f"Loan amount is {loan_to_income:.1f}x annual income. Exceeds maximum allowed ratio of 5x.")
     if default_prob > 0.70:
-        return ("REJECTED", "High credit default risk. Customer unlikely to repay loan.", "#ef4444")
+        return ("REJECTED", "High credit default risk. Customer unlikely to repay loan.")
     if behavioral_score >= 60 and default_prob > 0.40:
-        return ("REJECTED", "High behavioral risk combined with elevated default probability.", "#ef4444")
+        return ("REJECTED", "High behavioral risk combined with elevated default probability.")
     if default_prob < 0.20 and behavioral_score < 30 and segment in [1, 3] and loan_to_income <= 3:
-        return ("APPROVED", f"Excellent profile. Low default risk with premium or careful spender segment. Loan is {loan_to_income:.1f}x annual income.", "#10b981")
+        return ("APPROVED", f"Excellent profile. Low default risk with premium or careful spender segment. Loan is {loan_to_income:.1f}x annual income.")
     if default_prob < 0.30 and behavioral_score < 30 and loan_to_income <= 3:
-        return ("APPROVED", f"Good profile. Low default and behavioral risk. Loan is {loan_to_income:.1f}x annual income.", "#10b981")
+        return ("APPROVED", f"Good profile. Low default and behavioral risk. Loan is {loan_to_income:.1f}x annual income.")
     if default_prob < 0.40 and behavioral_score < 40 and segment in [1, 3, 4] and loan_to_income <= 2:
-        return ("APPROVED", "Acceptable risk profile. Loan approved with standard terms.", "#10b981")
+        return ("APPROVED", "Acceptable risk profile. Loan approved with standard terms.")
     if default_prob < 0.50 and behavioral_score < 60:
-        return ("REVIEW", f"Moderate risk profile. Loan is {loan_to_income:.1f}x annual income. Manual review recommended.", "#f59e0b")
-    return ("REJECTED", "Combined risk indicators too high. Loan application rejected.", "#ef4444")
+        return ("REVIEW", f"Moderate risk profile. Loan is {loan_to_income:.1f}x annual income. Manual review recommended.")
+    return ("REJECTED", "Combined risk indicators too high. Loan application rejected.")
 
-# --- MODERN UI STRINGS ---
 
-BASE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FinanSafe — {title}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <style>
-        body {{ font-family: 'Inter', sans-serif; background: #f8fafc; color: #1e293b; }}
-        .glass-nav {{ background: rgba(255, 255, 255, 0.8); backdrop-filter: blur(12px); border-bottom: 1px solid #e2e8f0; }}
-        .card-shadow {{ box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03); transition: all 0.3s ease; }}
-        .card-shadow:hover {{ box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.08); transform: translateY(-2px); }}
-        .form-input {{ border: 1px solid #e2e8f0; border-radius: 8px; transition: all 0.2s; background: #ffffff; }}
-        .form-input:focus {{ outline: none; border-color: #6366f1; ring: 3px; ring-color: rgba(99, 102, 241, 0.1); }}
-        .active-nav {{ color: #6366f1; position: relative; }}
-        .active-nav::after {{ content: ''; position: absolute; bottom: -18px; left: 0; width: 100%; height: 2px; background: #6366f1; }}
-        .btn-primary {{ background: linear-gradient(135deg, #6366f1 0%, #4f46e5 100%); transition: all 0.2s; }}
-        .btn-primary:hover {{ opacity: 0.9; transform: scale(1.01); }}
-        .status-badge {{ padding: 4px 12px; border-radius: 20px; font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }}
-        .APPROVED {{ background: #dcfce7; color: #15803d; }}
-        .REJECTED {{ background: #fee2e2; color: #b91c1c; }}
-        .REVIEW {{ background: #fef3c7; color: #92400e; }}
-        
-        /* Custom scrollbar */
-        ::-webkit-scrollbar {{ width: 8px; }}
-        ::-webkit-scrollbar-track {{ background: #f1f5f9; }}
-        ::-webkit-scrollbar-thumb {{ background: #cbd5e1; border-radius: 4px; }}
-    </style>
-</head>
-<body class="min-h-screen">
-    <nav class="glass-nav sticky top-0 z-50 px-6 py-4">
-        <div class="max-w-7xl mx-auto flex justify-between items-center">
-            <div class="flex items-center gap-2">
-                <div class="bg-indigo-600 p-2 rounded-lg text-white">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                </div>
-                <h1 class="text-xl font-bold tracking-tight text-slate-800">FinanSafe</h1>
-            </div>
-            <div class="flex gap-8 items-center text-sm font-semibold text-slate-500">
-                <a href="/" class="hover:text-indigo-600 transition-colors {nav_assess_cls}">Assessment</a>
-                <a href="/fraud" class="hover:text-indigo-600 transition-colors {nav_fraud_cls}">Fraud Logic</a>
-                <a href="/dashboard" class="hover:text-indigo-600 transition-colors {nav_dash_cls}">Dashboard</a>
-            </div>
-        </div>
-    </nav>
+# ---------------------------------------------------------------------------
+# Persistence (SQLite; legacy assessments.csv is imported once)
+# ---------------------------------------------------------------------------
 
-    <main class="max-w-7xl mx-auto p-6 lg:p-8">
-        {body}
-    </main>
-</body>
-</html>
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS assessments (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    age               INTEGER NOT NULL,
+    monthly_income    REAL NOT NULL,
+    annual_income     REAL NOT NULL,
+    spending_score    INTEGER NOT NULL,
+    debt_ratio        REAL NOT NULL,
+    utilization       REAL NOT NULL,
+    dependents        INTEGER NOT NULL,
+    credit_lines      INTEGER NOT NULL,
+    real_estate_loans INTEGER NOT NULL,
+    late_30_59        INTEGER NOT NULL,
+    late_60_89        INTEGER NOT NULL,
+    late_90           INTEGER NOT NULL,
+    loan_amount       REAL NOT NULL,
+    loan_to_income    REAL,
+    behavioral_score  INTEGER NOT NULL,
+    behavioral_label  TEXT NOT NULL,
+    behavioral_factors TEXT,
+    default_score     REAL NOT NULL,
+    default_label     TEXT NOT NULL,
+    segment           TEXT NOT NULL,
+    recommendation    TEXT NOT NULL,
+    reason            TEXT,
+    final_decision    TEXT,
+    reviewer_note     TEXT,
+    reviewed_at       TEXT
+);
+CREATE TABLE IF NOT EXISTS fraud_screenings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    TEXT NOT NULL,
+    txn_id        TEXT NOT NULL,
+    dataset_row   INTEGER NOT NULL,
+    amount        REAL NOT NULL,
+    txn_time      TEXT NOT NULL,
+    channel       TEXT NOT NULL,
+    risk_score    REAL NOT NULL,
+    predicted     INTEGER NOT NULL,
+    actual        INTEGER NOT NULL
+);
 """
 
-ASSESS_BODY = """
-<div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-10">
-    <div class="bg-white p-6 rounded-2xl card-shadow border border-slate-100 text-center">
-        <div class="text-indigo-600 font-bold text-3xl mb-1">3</div>
-        <div class="text-xs font-medium text-slate-400 uppercase tracking-widest">Active Models</div>
-    </div>
-    <div class="bg-white p-6 rounded-2xl card-shadow border border-slate-100 text-center">
-        <div class="text-emerald-500 font-bold text-3xl mb-1">92.4%</div>
-        <div class="text-xs font-medium text-slate-400 uppercase tracking-widest">Model Precision</div>
-    </div>
-    <div class="bg-white p-6 rounded-2xl card-shadow border border-slate-100 text-center">
-        <div class="text-amber-500 font-bold text-3xl mb-1">0.82</div>
-        <div class="text-xs font-medium text-slate-400 uppercase tracking-widest">AUC Score</div>
-    </div>
-    <div class="bg-white p-6 rounded-2xl card-shadow border border-slate-100 text-center">
-        <div class="text-slate-700 font-bold text-3xl mb-1">1.2ms</div>
-        <div class="text-xs font-medium text-slate-400 uppercase tracking-widest">Latency</div>
-    </div>
-</div>
 
-<div class="flex flex-col lg:flex-row gap-8">
-    <div class="lg:w-1/3">
-        <div class="bg-white rounded-2xl card-shadow border border-slate-100 overflow-hidden">
-            <div class="bg-slate-50 px-6 py-4 border-bottom border-slate-100">
-                <h3 class="text-sm font-bold text-slate-700 uppercase tracking-wider">Applicant Details</h3>
-            </div>
-            <form action="/analyze" method="post" class="p-6 space-y-4">
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">Full Name</label>
-                    <input type="text" name="name" class="form-input w-full px-4 py-2.5 text-sm" placeholder="John Doe" required>
-                </div>
-                <div class="grid grid-cols-2 gap-4">
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Age</label>
-                        <input type="number" name="age" class="form-input w-full px-4 py-2.5 text-sm" placeholder="32" required>
-                    </div>
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Dependents</label>
-                        <input type="number" name="dependents" class="form-input w-full px-4 py-2.5 text-sm" placeholder="2" required>
-                    </div>
-                </div>
-                <div class="grid grid-cols-2 gap-4">
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Monthly Inc. ($)</label>
-                        <input type="number" name="income" class="form-input w-full px-4 py-2.5 text-sm" required>
-                    </div>
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Annual Inc. ($)</label>
-                        <input type="number" name="annual_income" class="form-input w-full px-4 py-2.5 text-sm" required>
-                    </div>
-                </div>
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">Spending Score (1-100)</label>
-                    <input type="range" name="spending_score" min="1" max="100" class="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600">
-                </div>
-                <div class="grid grid-cols-2 gap-4">
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Debt Ratio</label>
-                        <input type="number" step="0.01" name="debt_ratio" class="form-input w-full px-4 py-2.5 text-sm" placeholder="0.45" required>
-                    </div>
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Utilization</label>
-                        <input type="number" step="0.01" name="utilization" class="form-input w-full px-4 py-2.5 text-sm" placeholder="0.30" required>
-                    </div>
-                </div>
-                <div class="grid grid-cols-3 gap-2">
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Lates 30d</label>
-                        <input type="number" name="late_30_59" class="form-input w-full px-4 py-2.5 text-sm" value="0">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Lates 60d</label>
-                        <input type="number" name="late_60_89" class="form-input w-full px-4 py-2.5 text-sm" value="0">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-bold text-slate-500 mb-1">Lates 90d</label>
-                        <input type="number" name="late_90" class="form-input w-full px-4 py-2.5 text-sm" value="0">
-                    </div>
-                </div>
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">Loan Amount ($)</label>
-                    <input type="number" name="loan_amount" class="form-input w-full px-4 py-2.5 text-sm font-bold text-indigo-700" placeholder="50000" required>
-                </div>
-                <div>
-                     <label class="block text-xs font-bold text-slate-500 mb-1">Credit Lines</label>
-                     <input type="number" name="credit_lines" class="form-input w-full px-4 py-2.5 text-sm" value="5">
-                </div>
-                <div>
-                     <label class="block text-xs font-bold text-slate-500 mb-1">Real Estate Loans</label>
-                     <input type="number" name="real_estate_loans" class="form-input w-full px-4 py-2.5 text-sm" value="0">
-                </div>
+def get_db() -> sqlite3.Connection:
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_FILE)
+        g.db.row_factory = sqlite3.Row
+    return g.db
 
-                <button type="submit" class="btn-primary w-full py-4 rounded-xl text-white font-bold text-sm shadow-lg shadow-indigo-200 mt-4 flex items-center justify-center gap-2">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
-                    Run Predictive Analysis
-                </button>
-            </form>
-        </div>
-    </div>
-    <div class="lg:w-2/3">
-        {results_html}
-    </div>
-</div>
-"""
 
-FRAUD_BODY = """
-<div class="max-w-4xl mx-auto">
-    <div class="bg-indigo-900 text-white p-8 rounded-3xl mb-8 flex flex-col md:flex-row justify-between items-center gap-6 shadow-2xl shadow-indigo-200">
-        <div class="md:w-2/3">
-            <h2 class="text-2xl font-bold mb-2">Real-time Transaction Shield</h2>
-            <p class="text-indigo-200 text-sm leading-relaxed">
-                Using PCA-transformed features and Deep Forest classifiers to identify anomalies in split seconds. This environment tests the model against actual banking data streams.
-            </p>
-        </div>
-        <div class="flex gap-4">
-            <div class="text-center">
-                <div class="text-2xl font-bold">99.1%</div>
-                <div class="text-[10px] uppercase font-bold text-indigo-300">Accuracy</div>
-            </div>
-            <div class="w-px h-10 bg-indigo-700"></div>
-            <div class="text-center">
-                <div class="text-2xl font-bold">0.1s</div>
-                <div class="text-[10px] uppercase font-bold text-indigo-300">Processing</div>
-            </div>
-        </div>
-    </div>
+@app.teardown_appcontext
+def close_db(_exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
 
-    <div class="grid grid-cols-1 md:grid-cols-12 gap-8">
-        <div class="md:col-span-4 space-y-6">
-            <div class="bg-white p-6 rounded-2xl card-shadow border border-slate-100">
-                <h3 class="text-xs font-bold text-slate-500 uppercase tracking-widest mb-6">Simulation Controls</h3>
-                {controls_html}
-            </div>
-            
-            <div class="bg-slate-800 text-slate-400 p-6 rounded-2xl text-[11px] leading-loose font-mono">
-                <span class="text-emerald-400"># Model metadata</span><br>
-                Type: XGBoostClassifier<br>
-                Features: V1-V28 (PCA), Amount, Time<br>
-                Scale: MinMaxScaled<br>
-                Last_Updated: 2024-03-15
-            </div>
-        </div>
-        <div class="md:col-span-8">
-            {fraud_html}
-        </div>
-    </div>
-</div>
-"""
 
-DASHBOARD_BODY = """
-<div class="space-y-8">
-    <div class="grid grid-cols-1 md:grid-cols-4 gap-6">
-        <div class="bg-white p-6 rounded-2xl card-shadow border-l-4 border-indigo-500">
-            <div class="text-slate-400 text-xs font-bold uppercase mb-1">Total Logs</div>
-            <div class="text-2xl font-bold text-slate-800">{total}</div>
-        </div>
-        <div class="bg-white p-6 rounded-2xl card-shadow border-l-4 border-emerald-500">
-            <div class="text-slate-400 text-xs font-bold uppercase mb-1">Approved</div>
-            <div class="text-2xl font-bold text-emerald-600">{approved}</div>
-        </div>
-        <div class="bg-white p-6 rounded-2xl card-shadow border-l-4 border-red-500">
-            <div class="text-slate-400 text-xs font-bold uppercase mb-1">Rejected</div>
-            <div class="text-2xl font-bold text-red-600">{rejected}</div>
-        </div>
-        <div class="bg-white p-6 rounded-2xl card-shadow border-l-4 border-amber-500">
-            <div class="text-slate-400 text-xs font-bold uppercase mb-1">Under Review</div>
-            <div class="text-2xl font-bold text-amber-600">{review}</div>
-        </div>
-    </div>
+def init_db():
+    con = sqlite3.connect(DB_FILE)
+    con.executescript(SCHEMA)
+    count = con.execute("SELECT COUNT(*) FROM assessments").fetchone()[0]
+    if count == 0 and os.path.exists(LEGACY_CSV):
+        imported = 0
+        with open(LEGACY_CSV, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                try:
+                    income = float(r["income"])
+                    loan = float(r["loan_amount"])
+                    lti = loan / (income * 12) if income > 0 else None
+                    con.execute(
+                        """INSERT INTO assessments (created_at, name, age, monthly_income, annual_income,
+                           spending_score, debt_ratio, utilization, dependents, credit_lines,
+                           real_estate_loans, late_30_59, late_60_89, late_90, loan_amount, loan_to_income,
+                           behavioral_score, behavioral_label, default_score, default_label, segment,
+                           recommendation)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (r["timestamp"], r["name"], int(float(r["age"])), income, float(r["annual_income"]),
+                         int(float(r["spending_score"])), float(r["debt_ratio"]), float(r["utilization"]),
+                         int(float(r["dependents"])), int(float(r["credit_lines"])),
+                         int(float(r["real_estate_loans"])), int(float(r["late_30_59"])),
+                         int(float(r["late_60_89"])), int(float(r["late_90"])), loan, lti,
+                         int(float(r["behavioral_score"])), r["behavioral_label"],
+                         float(r["default_score"]), r["default_label"], r["segment"], r["recommendation"]),
+                    )
+                    imported += 1
+                except (KeyError, ValueError) as exc:
+                    print(f"[FinanSafe] Skipped legacy row: {exc}")
+        print(f"[FinanSafe] Imported {imported} assessments from assessments.csv")
+    con.commit()
+    con.close()
 
-    <div class="bg-white rounded-2xl card-shadow border border-slate-100 overflow-hidden">
-        <div class="p-6 border-b border-slate-100 flex justify-between items-center">
-            <h3 class="font-bold text-slate-800">Historical Assessments</h3>
-            <span class="text-xs font-medium text-slate-400">Syncing live...</span>
-        </div>
-        <div class="overflow-x-auto">
-            {table_html}
-        </div>
-    </div>
-</div>
-"""
 
-def render_results(results):
-    if not results:
-        return """
-        <div class="bg-white rounded-2xl border-2 border-dashed border-slate-200 h-full flex flex-col items-center justify-center p-12 text-center">
-            <div class="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center mb-4">
-                <svg xmlns="http://www.w3.org/2000/svg" class="text-slate-300" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
-            </div>
-            <h4 class="text-slate-400 font-medium">Ready for input</h4>
-            <p class="text-slate-300 text-xs mt-1 max-w-[200px]">Complete the form on the left to generate a risk report.</p>
-        </div>"""
+init_db()
 
-    return f"""
-    <div class="space-y-6">
-        <div class="bg-white rounded-2xl card-shadow border border-slate-100 overflow-hidden">
-             <div class="p-6">
-                <div class="flex justify-between items-start mb-6">
-                    <div>
-                        <h2 class="text-2xl font-bold text-slate-800">{results['name']}</h2>
-                        <p class="text-sm text-slate-400">Profile Analysis • {datetime.now().strftime('%b %d, %Y')}</p>
-                    </div>
-                    <span class="px-3 py-1 bg-indigo-50 text-indigo-600 rounded-full text-[10px] font-bold uppercase">{results['segment_name']}</span>
-                </div>
-                
-                <div class="grid grid-cols-3 gap-6 py-6 border-y border-slate-50">
-                    <div>
-                        <div class="text-[10px] uppercase font-bold text-slate-400 mb-1">Monthly Income</div>
-                        <div class="text-lg font-bold text-slate-700">${results['income']}</div>
-                    </div>
-                    <div>
-                        <div class="text-[10px] uppercase font-bold text-slate-400 mb-1">Loan Amount</div>
-                        <div class="text-lg font-bold text-indigo-600">${results['loan_amount']}</div>
-                    </div>
-                    <div>
-                        <div class="text-[10px] uppercase font-bold text-slate-400 mb-1">Applicant Age</div>
-                        <div class="text-lg font-bold text-slate-700">{results['age']}</div>
-                    </div>
-                </div>
 
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8">
-                    <div class="p-5 bg-slate-50 rounded-2xl border border-slate-100">
-                        <div class="flex justify-between items-end mb-2">
-                            <span class="text-xs font-bold text-slate-500 uppercase tracking-wider">Behavioral Risk</span>
-                            <span class="text-lg font-bold" style="color:{results['behavioral_color']}">{results['behavioral_label']}</span>
-                        </div>
-                        <div class="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                            <div class="h-full rounded-full transition-all duration-700" style="width:{results['behavioral_score']}%; background:{results['behavioral_color']}"></div>
-                        </div>
-                        <p class="text-[10px] text-slate-400 mt-2 font-medium">Based on payment history & debt-to-income ratios.</p>
-                    </div>
+def row_to_assessment(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["behavioral_factors"] = json.loads(d["behavioral_factors"]) if d.get("behavioral_factors") else None
+    d["status"] = d["final_decision"] or d["recommendation"]
+    return d
 
-                    <div class="p-5 bg-slate-50 rounded-2xl border border-slate-100">
-                        <div class="flex justify-between items-end mb-2">
-                            <span class="text-xs font-bold text-slate-500 uppercase tracking-wider">Default Prob.</span>
-                            <span class="text-lg font-bold" style="color:{results['default_color']}">{results['default_label']}</span>
-                        </div>
-                        <div class="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
-                            <div class="h-full rounded-full transition-all duration-700" style="width:{results['default_score']}%; background:{results['default_color']}"></div>
-                        </div>
-                        <p class="text-[10px] text-slate-400 mt-2 font-medium">ML generated probability: {results['default_score']}%</p>
-                    </div>
-                </div>
-             </div>
-        </div>
 
-        <div class="bg-white rounded-3xl card-shadow border-2 border-indigo-50 p-8 text-center relative overflow-hidden">
-            <div class="absolute top-0 right-0 p-4 opacity-5">
-                <svg width="100" height="100" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
-            </div>
-            <h3 class="text-xs font-bold text-slate-400 uppercase tracking-[0.2em] mb-4">Final Determination</h3>
-            <div class="text-5xl font-black mb-4 tracking-tighter" style="color:{results['rec_color']}">{results['rec_verdict']}</div>
-            <p class="text-slate-600 text-sm leading-relaxed max-w-md mx-auto">{results['rec_reason']}</p>
-        </div>
-    </div>
-    """
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
 
-def render_fraud(fraud_result):
-    if not fraud_result:
-        return """
-        <div class="bg-white rounded-2xl border-2 border-dashed border-slate-200 h-full flex flex-col items-center justify-center p-12 text-center">
-             <div class="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center mb-4">
-                <svg xmlns="http://www.w3.org/2000/svg" class="text-slate-300" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            </div>
-            <h4 class="text-slate-400 font-medium">Monitoring Stream</h4>
-            <p class="text-slate-300 text-xs mt-1">Select a transaction type to run automated verification.</p>
-        </div>"""
+# field: (type, min, max, required)
+ASSESSMENT_FIELDS = {
+    "age": (int, 18, 100),
+    "monthly_income": (float, 1, 10_000_000),
+    "annual_income": (float, 1, 120_000_000),
+    "spending_score": (int, 1, 100),
+    "debt_ratio": (float, 0, 10),
+    "utilization": (float, 0, 5),
+    "dependents": (int, 0, 20),
+    "credit_lines": (int, 0, 100),
+    "real_estate_loans": (int, 0, 50),
+    "late_30_59": (int, 0, 99),
+    "late_60_89": (int, 0, 99),
+    "late_90": (int, 0, 99),
+    "loan_amount": (float, 1, 1_000_000_000),
+}
 
-    return f"""
-    <div class="bg-white rounded-2xl card-shadow border border-slate-100 p-8">
-        <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8">
-            <div>
-                <div class="text-[10px] font-black text-slate-300 uppercase tracking-widest mb-1">TXN ID: {fraud_result['txn_id']}</div>
-                <div class="text-4xl font-black text-slate-800">${fraud_result['amount']}</div>
-            </div>
-            <div class="text-right">
-                <div class="text-sm font-bold text-slate-500">{fraud_result['location']}</div>
-                <div class="text-xs text-slate-400">{fraud_result['time']}</div>
-            </div>
-        </div>
 
-        <div class="grid grid-cols-2 gap-4 mb-8">
-            <div class="p-4 bg-slate-50 rounded-xl border border-slate-100 text-center">
-                <div class="text-[10px] font-bold text-slate-400 uppercase mb-1">Risk Confidence</div>
-                <div class="text-2xl font-bold" style="color:{fraud_result['risk_color']}">{fraud_result['risk_score']}%</div>
-            </div>
-            <div class="p-4 bg-slate-50 rounded-xl border border-slate-100 text-center">
-                <div class="text-[10px] font-bold text-slate-400 uppercase mb-1">Known Label</div>
-                <div class="text-2xl font-bold text-slate-700">{fraud_result['actual']}</div>
-            </div>
-        </div>
+def validate_assessment(payload: dict):
+    errors: dict[str, str] = {}
+    clean: dict = {}
 
-        <div class="relative h-4 bg-slate-100 rounded-full overflow-hidden mb-10">
-            <div class="h-full rounded-full transition-all duration-1000" style="width:{fraud_result['risk_score']}%; background:{fraud_result['risk_color']}"></div>
-        </div>
+    name = str(payload.get("name", "")).strip()
+    if not name:
+        errors["name"] = "Applicant name is required."
+    elif len(name) > 100:
+        errors["name"] = "Name must be 100 characters or fewer."
+    clean["name"] = name
 
-        <div class="py-6 px-8 rounded-2xl text-center border-2 font-black text-xl uppercase tracking-wider {fraud_result['verdict_class']}" 
-             style="border-color: currentColor; background-color: transparent">
-            {fraud_result['verdict']}
-        </div>
-        
-        <style>
-            .verdict-fraud {{ color: #ef4444; background: #fef2f2 !important; }}
-            .verdict-legit {{ color: #10b981; background: #f0fdf4 !important; }}
-        </style>
-    </div>
-    """
+    for field, (typ, lo, hi) in ASSESSMENT_FIELDS.items():
+        raw = payload.get(field)
+        if raw is None or raw == "":
+            errors[field] = "Required."
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            errors[field] = "Must be a number."
+            continue
+        if not np.isfinite(value):
+            errors[field] = "Must be a number."
+            continue
+        if typ is int and value != int(value):
+            errors[field] = "Must be a whole number."
+            continue
+        if value < lo or value > hi:
+            errors[field] = f"Must be between {lo:,} and {hi:,}."
+            continue
+        clean[field] = typ(value)
+    return clean, errors
 
-# --- Routes (Keeping original logic, just formatting HTML) ---
 
-@app.route('/')
-def home():
-    html = BASE.format(
-        title="Customer Assessment",
-        nav_assess_cls="active-nav", nav_fraud_cls="", nav_dash_cls="",
-        body=ASSESS_BODY.format(results_html=render_results(None))
-    )
-    return html
+def api_error(message: str, status: int, **extra):
+    return jsonify({"error": message, **extra}), status
 
-@app.route('/fraud')
-def fraud_page():
-    if df_fraud is not None:
-        controls = f"""
-        <div class="space-y-3">
-            <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="fraud"><button type="submit" class="w-full py-3 bg-red-50 text-red-600 font-bold rounded-xl text-xs hover:bg-red-100 transition-colors">SIMULATE FRAUD</button></form>
-            <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="legit"><button type="submit" class="w-full py-3 bg-emerald-50 text-emerald-600 font-bold rounded-xl text-xs hover:bg-emerald-100 transition-colors">SIMULATE LEGIT</button></form>
-            <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="random"><button type="submit" class="w-full py-3 bg-indigo-50 text-indigo-600 font-bold rounded-xl text-xs hover:bg-indigo-100 transition-colors">RANDOM STREAM</button></form>
-        </div>"""
-    else:
-        controls = """
-        <div class="p-4 bg-amber-50 border border-amber-100 rounded-xl text-amber-800 text-xs leading-relaxed">
-            <strong>Dataset missing:</strong><br> Please upload <code>creditcard.csv</code> to project root to enable transaction testing.
-        </div>"""
 
-    html = BASE.format(
-        title="Fraud Detection",
-        nav_assess_cls="", nav_fraud_cls="active-nav", nav_dash_cls="",
-        body=FRAUD_BODY.format(controls_html=controls, fraud_html=render_fraud(None))
-    )
-    return html
+# ---------------------------------------------------------------------------
+# API — system
+# ---------------------------------------------------------------------------
 
-@app.route('/analyze', methods=['POST'])
-def analyze():
-    data = request.form
-    behavioral_score, behavioral_label, behavioral_color = calculate_behavioral_risk(
-        float(data['debt_ratio']),  float(data['utilization']),
-        int(data['late_30_59']),    int(data['late_60_89']),   int(data['late_90']),
-        int(data['dependents']),    float(data['income']),     float(data['loan_amount'])
+def describe_model(key: str):
+    m = models.get(key)
+    if m is None:
+        return {"loaded": False, "error": model_errors.get(key, "Not loaded")}
+    info = {"loaded": True, "algorithm": type(m).__name__}
+    if hasattr(m, "n_estimators"):
+        info["n_estimators"] = int(m.n_estimators)
+    if hasattr(m, "feature_names_in_"):
+        info["features"] = [str(x) for x in m.feature_names_in_]
+    if hasattr(m, "n_clusters"):
+        info["n_clusters"] = int(m.n_clusters)
+        info["cluster_centers"] = [
+            {"segment": SEGMENT_NAMES.get(i, f"Cluster {i}"),
+             "annual_income_k": round(float(c[0]), 1), "spending_score": round(float(c[1]), 1)}
+            for i, c in enumerate(m.cluster_centers_)
+        ]
+    if hasattr(m, "feature_importances_") and hasattr(m, "feature_names_in_"):
+        pairs = sorted(zip(m.feature_names_in_, m.feature_importances_), key=lambda p: -p[1])
+        info["top_features"] = [{"feature": str(n), "importance": round(float(v), 4)} for n, v in pairs[:10]]
+    return info
+
+
+@app.get("/api/system")
+def system_status():
+    return jsonify({
+        "models": {
+            "default": {**describe_model("default"), "name": "Credit default prediction",
+                        "dataset": "Give Me Some Credit (Kaggle, 150k records)",
+                        "reported_metrics": {"ROC-AUC": 0.82, "Accuracy": 0.82}},
+            "segment": {**describe_model("segment"), "name": "Customer segmentation",
+                        "dataset": "Mall Customer Segmentation (Kaggle)",
+                        "reported_metrics": {"Silhouette": 0.55}},
+            "fraud": {**describe_model("fraud"), "name": "Transaction fraud detection",
+                      "dataset": "Credit Card Fraud Detection, ULB (284,807 transactions)",
+                      "reported_metrics": {"ROC-AUC": 0.99, "Fraud recall": 0.85, "Accuracy": 0.99}},
+        },
+        "fraud_dataset": {
+            "loaded": df_fraud is not None,
+            "transactions": int(len(df_fraud)) if df_fraud is not None else 0,
+            "fraud_cases": int(len(fraud_idx)) if fraud_idx is not None else 0,
+        },
+        "segments": SEGMENT_NAMES,
+        "server_time": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+# ---------------------------------------------------------------------------
+# API — credit assessments
+# ---------------------------------------------------------------------------
+
+@app.post("/api/assessments")
+def create_assessment():
+    missing = [k for k in ("default", "segment") if k not in models]
+    if missing:
+        return api_error("Required models are not loaded: " + ", ".join(missing), 503)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return api_error("Expected a JSON body.", 400)
+    data, errors = validate_assessment(payload)
+    if errors:
+        return api_error("Some fields are invalid.", 422, fields=errors)
+
+    started = time.perf_counter()
+    b_score, b_label, factors = calculate_behavioral_risk(
+        data["debt_ratio"], data["utilization"], data["late_30_59"], data["late_60_89"],
+        data["late_90"], data["dependents"], data["monthly_income"], data["loan_amount"],
     )
 
-    default_features = pd.DataFrame([[
-        float(data['utilization']),     int(data['age']),
-        int(data['late_30_59']),        float(data['debt_ratio']),
-        float(data['income']),          int(data['credit_lines']),
-        int(data['late_90']),           int(data['real_estate_loans']),
-        int(data['late_60_89']),        int(data['dependents'])
-    ]], columns=[
-        'RevolvingUtilizationOfUnsecuredLines', 'age',
-        'NumberOfTime30-59DaysPastDueNotWorse', 'DebtRatio',
-        'MonthlyIncome',                        'NumberOfOpenCreditLinesAndLoans',
-        'NumberOfTimes90DaysLate',              'NumberRealEstateLoansOrLines',
-        'NumberOfTime60-89DaysPastDueNotWorse', 'NumberOfDependents'
-    ])
-
-    default_prob  = default_model.predict_proba(default_features)[0][1]
+    features = pd.DataFrame([[
+        data["utilization"], data["age"], data["late_30_59"], data["debt_ratio"],
+        data["monthly_income"], data["credit_lines"], data["late_90"],
+        data["real_estate_loans"], data["late_60_89"], data["dependents"],
+    ]], columns=DEFAULT_FEATURES)
+    default_prob = float(models["default"].predict_proba(features)[0][1])
     default_score = round(default_prob * 100, 1)
 
-    if default_score >= 60:
-        default_label, default_color = "HIGH RISK",   "#ef4444"
-    elif default_score >= 30:
-        default_label, default_color = "MEDIUM RISK", "#f59e0b"
-    else:
-        default_label, default_color = "LOW RISK",    "#10b981"
+    segment = int(models["segment"].predict(
+        np.array([[data["annual_income"] / 1000, float(data["spending_score"])]]))[0])
+    segment_name = SEGMENT_NAMES.get(segment, "Unknown")
 
-    annual_income_k = float(data['annual_income']) / 1000
-    segment = int(segment_model.predict(np.array([[annual_income_k, float(data['spending_score'])]]))[0])
-    segment_name = segment_names.get(segment, "Unknown")
+    verdict, reason = get_loan_recommendation(
+        default_prob, b_score, segment, data["monthly_income"], data["loan_amount"])
+    lti = data["loan_amount"] / (data["monthly_income"] * 12)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
 
-    rec_verdict, rec_reason, rec_color = get_loan_recommendation(
-        default_prob, behavioral_score, segment,
-        float(data['income']), float(data['loan_amount'])
+    db = get_db()
+    cur = db.execute(
+        """INSERT INTO assessments (created_at, name, age, monthly_income, annual_income, spending_score,
+           debt_ratio, utilization, dependents, credit_lines, real_estate_loans, late_30_59, late_60_89,
+           late_90, loan_amount, loan_to_income, behavioral_score, behavioral_label, behavioral_factors,
+           default_score, default_label, segment, recommendation, reason)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), data["name"], data["age"], data["monthly_income"],
+         data["annual_income"], data["spending_score"], data["debt_ratio"], data["utilization"],
+         data["dependents"], data["credit_lines"], data["real_estate_loans"], data["late_30_59"],
+         data["late_60_89"], data["late_90"], data["loan_amount"], lti, b_score, b_label,
+         json.dumps(factors), default_score, risk_label(default_score), segment_name, verdict, reason),
     )
+    db.commit()
+    row = db.execute("SELECT * FROM assessments WHERE id = ?", (cur.lastrowid,)).fetchone()
+    result = row_to_assessment(row)
+    result["processing_ms"] = elapsed_ms
+    return jsonify(result), 201
 
-    with open(DATA_FILE, 'a', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            data['name'], data['age'], data['income'],
-            data['annual_income'], data['spending_score'], data['debt_ratio'],
-            data['utilization'], data['dependents'], data['credit_lines'],
-            data['real_estate_loans'], data['late_30_59'], data['late_60_89'],
-            data['late_90'], data['loan_amount'],
-            behavioral_score, behavioral_label,
-            default_score, default_label,
-            segment_name, rec_verdict
-        ])
 
-    results = {
-        "name": data['name'], "age": data['age'], "income": data['income'],
-        "loan_amount": data['loan_amount'], "segment_name": segment_name,
-        "behavioral_score": behavioral_score, "behavioral_label": behavioral_label, "behavioral_color": behavioral_color,
-        "default_score": default_score, "default_label": default_label, "default_color": default_color,
-        "rec_verdict": rec_verdict, "rec_reason": rec_reason, "rec_color": rec_color
+@app.get("/api/assessments")
+def list_assessments():
+    rows = get_db().execute("SELECT * FROM assessments ORDER BY created_at DESC, id DESC").fetchall()
+    return jsonify([row_to_assessment(r) for r in rows])
+
+
+@app.get("/api/assessments/<int:assessment_id>")
+def get_assessment(assessment_id: int):
+    row = get_db().execute("SELECT * FROM assessments WHERE id = ?", (assessment_id,)).fetchone()
+    if row is None:
+        return api_error("Assessment not found.", 404)
+    return jsonify(row_to_assessment(row))
+
+
+@app.patch("/api/assessments/<int:assessment_id>/review")
+def review_assessment(assessment_id: int):
+    payload = request.get_json(silent=True) or {}
+    decision = payload.get("final_decision")
+    note = str(payload.get("reviewer_note", "")).strip()
+    if decision not in ("APPROVED", "REJECTED"):
+        return api_error("final_decision must be APPROVED or REJECTED.", 422,
+                         fields={"final_decision": "Choose approve or reject."})
+    if not note:
+        return api_error("A reviewer note is required.", 422,
+                         fields={"reviewer_note": "Explain the reason for this decision."})
+    if len(note) > 2000:
+        return api_error("Note is too long.", 422, fields={"reviewer_note": "Keep the note under 2,000 characters."})
+    db = get_db()
+    row = db.execute("SELECT id FROM assessments WHERE id = ?", (assessment_id,)).fetchone()
+    if row is None:
+        return api_error("Assessment not found.", 404)
+    db.execute("UPDATE assessments SET final_decision = ?, reviewer_note = ?, reviewed_at = ? WHERE id = ?",
+               (decision, note, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), assessment_id))
+    db.commit()
+    return get_assessment(assessment_id)
+
+
+EXPORT_COLUMNS = ["id", "created_at", "name", "age", "monthly_income", "annual_income", "spending_score",
+                  "debt_ratio", "utilization", "dependents", "credit_lines", "real_estate_loans",
+                  "late_30_59", "late_60_89", "late_90", "loan_amount", "loan_to_income",
+                  "behavioral_score", "behavioral_label", "default_score", "default_label", "segment",
+                  "recommendation", "reason", "final_decision", "reviewer_note", "reviewed_at"]
+
+
+@app.get("/api/assessments/export.csv")
+def export_assessments():
+    rows = get_db().execute(
+        f"SELECT {', '.join(EXPORT_COLUMNS)} FROM assessments ORDER BY created_at DESC, id DESC").fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(EXPORT_COLUMNS)
+    for r in rows:
+        # Neutralise spreadsheet formula injection in free-text fields.
+        writer.writerow([("'" + v) if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else v
+                         for v in tuple(r)])
+    filename = f"finansafe-assessments-{datetime.now():%Y%m%d-%H%M}.csv"
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+# ---------------------------------------------------------------------------
+# API — fraud screening
+# ---------------------------------------------------------------------------
+
+@app.post("/api/fraud/screen")
+def screen_transaction():
+    if "fraud" not in models:
+        return api_error("Fraud model is not loaded.", 503)
+    # All of these are set together when creditcard.csv loads; checking each one
+    # also lets the type checker know they are not None below.
+    if (df_fraud is None or fraud_idx is None or legit_idx is None or original_amounts is None
+            or original_times is None or legit_mean is None or legit_std is None):
+        return api_error("creditcard.csv was not found in the project root, so there are no "
+                         "transactions to screen.", 503)
+
+    payload = request.get_json(silent=True) or {}
+    kind = payload.get("type", "random")
+    if kind not in ("fraud", "legit", "random"):
+        return api_error("type must be fraud, legit or random.", 422)
+    if kind == "random":
+        kind = "fraud" if random.random() < 0.5 else "legit"
+    row_idx = int(random.choice(fraud_idx if kind == "fraud" else legit_idx))
+
+    # Plain dict of column -> scalar for this transaction.
+    sample = df_fraud.loc[row_idx].to_dict()
+    x = pd.DataFrame([[sample[c] for c in fraud_feature_cols]], columns=fraud_feature_cols)
+    started = time.perf_counter()
+    probability = float(models["fraud"].predict_proba(x)[0][1])
+    prediction = int(models["fraud"].predict(x)[0])
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    actual = int(sample["Class"])
+
+    # Signals: the model's most important features, with how far this transaction
+    # sits from the average legitimate transaction (z-score).
+    m = models["fraud"]
+    importances = sorted(zip(fraud_feature_cols, m.feature_importances_), key=lambda p: -p[1])[:8]
+    signals = [{
+        "feature": f,
+        "importance": round(float(imp), 4),
+        "value": round(float(sample[f]), 3),
+        "z_score": round(float((sample[f] - legit_mean[f]) / legit_std[f]), 2),
+    } for f, imp in importances]
+
+    record = {
+        "txn_id": f"TXN-{random.randint(100000, 999999)}",
+        "dataset_row": row_idx,
+        "amount": round(float(original_amounts[row_idx]), 2),
+        "txn_time": seconds_to_time(float(original_times[row_idx])),
+        "channel": random.choice(CHANNELS),
+        "risk_score": round(probability * 100, 1),
+        "predicted": prediction,
+        "actual": actual,
     }
+    db = get_db()
+    cur = db.execute(
+        """INSERT INTO fraud_screenings (created_at, txn_id, dataset_row, amount, txn_time, channel,
+           risk_score, predicted, actual) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), record["txn_id"], row_idx, record["amount"],
+         record["txn_time"], record["channel"], record["risk_score"], prediction, actual))
+    db.commit()
+    return jsonify({"id": cur.lastrowid, "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    **record, "signals": signals, "processing_ms": elapsed_ms}), 201
 
-    html = BASE.format(
-        title="Customer Assessment",
-        nav_assess_cls="active-nav", nav_fraud_cls="", nav_dash_cls="",
-        body=ASSESS_BODY.format(results_html=render_results(results))
-    )
-    return html
 
-@app.route('/fraud_predict', methods=['POST'])
-def fraud_predict():
-    if df_fraud is None: return redirect(url_for('fraud_page'))
+@app.get("/api/fraud/screenings")
+def list_screenings():
+    try:
+        limit = max(1, min(int(request.args.get("limit", 200)), 1000))
+    except ValueError:
+        limit = 200
+    db = get_db()
+    rows = db.execute("SELECT * FROM fraud_screenings ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    totals = db.execute(
+        """SELECT COUNT(*) AS total,
+                  SUM(predicted = 1 AND actual = 1) AS tp,
+                  SUM(predicted = 1 AND actual = 0) AS fp,
+                  SUM(predicted = 0 AND actual = 0) AS tn,
+                  SUM(predicted = 0 AND actual = 1) AS fn,
+                  SUM(CASE WHEN predicted = 1 THEN amount ELSE 0 END) AS blocked_amount
+           FROM fraud_screenings""").fetchone()
+    return jsonify({"items": [dict(r) for r in rows],
+                    "totals": {k: (totals[k] or 0) for k in totals.keys()}})
 
-    transaction_type = request.form['type']
-    if transaction_type == 'fraud':
-        idx = random.randint(0, len(fraud_samples) - 1); sample = fraud_samples.iloc[idx]
-        amount = fraud_amounts.iloc[idx]; time_v = fraud_times.iloc[idx]; actual = 1
-    elif transaction_type == 'legit':
-        idx = random.randint(0, len(legit_samples) - 1); sample = legit_samples.iloc[idx]
-        amount = legit_amounts.iloc[idx]; time_v = legit_times.iloc[idx]; actual = 0
-    else: # random
-        if random.random() < 0.5:
-            idx = random.randint(0, len(fraud_samples) - 1); sample = fraud_samples.iloc[idx]
-            amount = fraud_amounts.iloc[idx]; time_v = fraud_times.iloc[idx]; actual = 1
-        else:
-            idx = random.randint(0, len(legit_samples) - 1); sample = legit_samples.iloc[idx]
-            amount = legit_amounts.iloc[idx]; time_v = legit_times.iloc[idx]; actual = 0
 
-    feature_cols = [col for col in df_fraud.columns if col != 'Class']
-    df_input = pd.DataFrame(sample[feature_cols].values.reshape(1, -1), columns=feature_cols)
-    probability = fraud_model.predict_proba(df_input)[0][1]
-    prediction = fraud_model.predict(df_input)[0]
-    risk_score = round(probability * 100, 1)
+@app.delete("/api/fraud/screenings")
+def clear_screenings():
+    db = get_db()
+    db.execute("DELETE FROM fraud_screenings")
+    db.commit()
+    return "", 204
 
-    risk_color = "#ef4444" if risk_score >= 60 else ("#f59e0b" if risk_score >= 30 else "#10b981")
 
-    fraud_result = {
-        "txn_id": f"TXN-{random.randint(100000, 999999)}", "amount": f"{amount:.2f}",
-        "time": seconds_to_time(time_v), "location": random.choice(LOCATIONS),
-        "risk_score": risk_score, "risk_color": risk_color,
-        "verdict": "FRAUD DETECTED — Transaction Blocked" if prediction == 1 else "LEGITIMATE — Transaction Approved",
-        "verdict_class": "verdict-fraud" if prediction == 1 else "verdict-legit",
-        "actual": "FRAUD" if actual == 1 else "Legitimate"
-    }
+# ---------------------------------------------------------------------------
+# Frontend hosting (production build) + API 404s
+# ---------------------------------------------------------------------------
 
-    controls = f"""
-    <div class="space-y-3">
-        <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="fraud"><button type="submit" class="w-full py-3 bg-red-50 text-red-600 font-bold rounded-xl text-xs hover:bg-red-100 transition-colors">SIMULATE FRAUD</button></form>
-        <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="legit"><button type="submit" class="w-full py-3 bg-emerald-50 text-emerald-600 font-bold rounded-xl text-xs hover:bg-emerald-100 transition-colors">SIMULATE LEGIT</button></form>
-        <form action="/fraud_predict" method="post"><input type="hidden" name="type" value="random"><button type="submit" class="w-full py-3 bg-indigo-50 text-indigo-600 font-bold rounded-xl text-xs hover:bg-indigo-100 transition-colors">RANDOM STREAM</button></form>
-    </div>"""
+@app.route("/api/<path:_unused>", methods=["GET", "POST", "PATCH", "DELETE", "PUT"])
+def api_not_found(_unused):
+    return api_error("Unknown API endpoint.", 404)
 
-    html = BASE.format(
-        title="Fraud Detection",
-        nav_assess_cls="", nav_fraud_cls="active-nav", nav_dash_cls="",
-        body=FRAUD_BODY.format(controls_html=controls, fraud_html=render_fraud(fraud_result))
-    )
-    return html
 
-@app.route('/dashboard')
-def dashboard():
-    records = []
-    total = approved = rejected = review = 0
-    if os.path.exists(DATA_FILE):
-        try:
-            df_data = pd.read_csv(DATA_FILE)
-            if not df_data.empty:
-                records = df_data.to_dict('records')
-                total = len(records)
-                approved = sum(1 for r in records if r.get('recommendation') == 'APPROVED')
-                rejected = sum(1 for r in records if r.get('recommendation') == 'REJECTED')
-                review = sum(1 for r in records if r.get('recommendation') == 'REVIEW')
-        except: pass
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def frontend(path: str):
+    if not os.path.isdir(FRONTEND_DIST):
+        return Response(
+            "<h1>FinanSafe API is running</h1><p>The frontend has not been built yet. Run "
+            "<code>npm install && npm run build</code> inside <code>frontend/</code>, or start the dev "
+            "server with <code>npm run dev</code> and open http://localhost:5173.</p>",
+            mimetype="text/html")
+    file_path = os.path.join(FRONTEND_DIST, path)
+    if path and os.path.isfile(file_path):
+        return send_from_directory(FRONTEND_DIST, path)
+    if path.startswith("assets/"):
+        abort(404)
+    return send_from_directory(FRONTEND_DIST, "index.html")
 
-    rows = ""
-    for r in records:
-        rec = r.get('recommendation', '')
-        rows += f"""
-        <tr class="hover:bg-slate-50 transition-colors">
-            <td class="px-6 py-4 text-xs text-slate-500 font-medium whitespace-nowrap">{r.get('timestamp', '')}</td>
-            <td class="px-6 py-4 text-sm font-bold text-slate-700">{r.get('name', '')}</td>
-            <td class="px-6 py-4 text-sm text-slate-600 text-center">{r.get('age', '')}</td>
-            <td class="px-6 py-4 text-sm text-slate-600 font-semibold">${r.get('income', '')}</td>
-            <td class="px-6 py-4 text-sm font-bold text-indigo-600">${r.get('loan_amount', '')}</td>
-            <td class="px-6 py-4">
-                <div class="flex items-center gap-2">
-                    <span class="text-xs font-bold text-slate-500">{r.get('default_label', '')}</span>
-                </div>
-            </td>
-            <td class="px-6 py-4 text-center">
-                <span class="status-badge {rec}">{rec}</span>
-            </td>
-        </tr>"""
 
-    table_html = f"""
-    <table class="w-full text-left">
-        <thead class="bg-slate-50 border-b border-slate-100">
-            <tr>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">Timestamp</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">Applicant</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider text-center">Age</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">Monthly Inc.</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">Loan</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider">ML Risk</th>
-                <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-wider text-center">Outcome</th>
-            </tr>
-        </thead>
-        <tbody>
-            {rows if records else '<tr><td colspan="7" class="py-12 text-center text-slate-400 italic">No activity logs found.</td></tr>'}
-        </tbody>
-    </table>"""
-
-    html = BASE.format(
-        title="Dashboard",
-        nav_assess_cls="", nav_fraud_cls="", nav_dash_cls="active-nav",
-        body=DASHBOARD_BODY.format(total=total, approved=approved, rejected=rejected, review=review, table_html=table_html)
-    )
-    return html
-
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)), debug=False)
